@@ -67,6 +67,15 @@ let package = Package(
                 .product(name: "SwiftSyntaxMacrosTestSupport", package: "swift-syntax"),
             ]
         ),
+        .testTarget(
+            name: "ForkedCloudKitTests",
+            dependencies: [
+                "Forked",
+                "ForkedMerge",
+                "ForkedModel",
+                "ForkedCloudKit",
+            ]
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

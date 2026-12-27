@@ -1,6 +1,7 @@
 #if canImport(CloudKit)
 import CloudKit
 import AsyncAlgorithms
+import os.log
 
 private enum AssetRecordKey {
     case deleted
@@ -129,6 +130,13 @@ public final class CloudKitAssets: @unchecked Sendable {
         // If this is first sync, add all local files
         if isFirstSync {
             uploadAllLocalFiles()
+        }
+        
+        // Earlier versions could make downloaded files empty
+        Task { [weak self] in
+            await Self.restoreEmptyAssets(of: { self }) { fileName in
+                try await container.privateCloudDatabase.record(for: CKRecord.ID(recordName: fileName, zoneID: zoneID))
+            }
         }
     }
     
@@ -373,9 +381,7 @@ extension CloudKitAssets: CKSyncEngineDelegate {
                     let zoneID = CKRecordZone.ID(zoneName: zoneName)
                     let recordID = CKRecord.ID(recordName: fileName, zoneID: zoneID)
                     if let asset = try? await engine?.database.record(for: recordID) {
-                        let destinationURL = rootDirectory.appendingPathComponent(fileName)
-                        try? asset.reconstructAsset(to: destinationURL)
-                        addToChangeStreams(AssetChange(fileName: fileName, initiatedLocally: false))
+                        use(asset)
                     }
                 }
             }
@@ -409,19 +415,76 @@ extension CloudKitAssets: CKSyncEngineDelegate {
     public func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
         let pendingChanges = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pendingChanges) { [self] recordID in
-            let fileName = recordID.recordName
-            let assetURL = rootDirectory.appendingPathComponent(fileName)
-            
-            // Try to fetch existing record first
-            let record = (try? await engine?.database.record(for: recordID)) ?? CKRecord(recordType: recordType, recordID: recordID)
-            
-            if FileManager.default.fileExists(atPath: assetURL.path) {
-                try? record.addAsset(assetURL, tempDir: tempDirURL)
-            } else {
-                record[AssetRecordKey.deleted.string] = true
-            }
-            
+            await recordForUpload(recordID, existing: fetchResult(recordID, from: syncEngine.database))
+        }
+    }
+    
+    private func fetchResult(_ recordID: CKRecord.ID, from database: CKDatabase) async -> Result<CKRecord, Swift.Error> {
+        do { return .success(try await database.record(for: recordID)) } catch { return .failure(error) }
+    }
+    
+    /// Applies a record from iCloud to the local file.
+    func use(_ record: CKRecord) {
+        let fileName = record.recordID.recordName
+        let fileURL = rootDirectory.appendingPathComponent(fileName)
+        if record.assetContent == .empty, FileManager.default.fileExists(atPath: fileURL.path), !fileURL.isEmptyFile { return }
+        _ = try? record.reconstructAsset(to: fileURL)
+        addToChangeStreams(AssetChange(fileName: fileName, initiatedLocally: false))
+    }
+    
+    /// The record to send for a file, or `nil` to send nothing now.
+    /// After a failed fetch this is a new record. iCloud does not accept it over an existing one, and
+    /// without a network the engine tries again.
+    func recordForUpload(_ recordID: CKRecord.ID, existing: Result<CKRecord, Swift.Error>) -> CKRecord? {
+        let assetURL = rootDirectory.appendingPathComponent(recordID.recordName)
+        let record = (try? existing.get()) ?? CKRecord(recordType: recordType, recordID: recordID)
+        
+        guard FileManager.default.fileExists(atPath: assetURL.path) else {
+            record[AssetRecordKey.deleted.string] = true
             return record
+        }
+        
+        if assetURL.isEmptyFile {
+            // Never send an empty file over content, or when it is not known what iCloud has
+            switch existing {
+            case .success(let existing) where existing.assetContent == .present:
+                if restoreEmptyAsset(at: assetURL, from: existing) {
+                    engine?.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                }
+                return nil
+            case .success(let existing) where existing.assetContent == .unknown:
+                return nil
+            case .failure(let error) where (error as? CKError)?.code != .unknownItem:
+                return nil
+            default:
+                break
+            }
+        }
+        
+        do {
+            try record.addAsset(assetURL, tempDir: tempDirURL)
+            return record
+        } catch {
+            return nil
+        }
+    }
+    
+    /// Fetches the content of the local files that are empty. This never sends anything.
+    /// It ends when `assets` is gone, because another object can then use the same directory.
+    static func restoreEmptyAssets(of assets: () -> CloudKitAssets?, fetch: (String) async throws -> CKRecord) async {
+        for fileURL in (try? assets()?.listAssets()) ?? [] where fileURL.isEmptyFile && assets() != nil {
+            guard let record = try? await fetch(fileURL.lastPathComponent), record.assetContent == .present else { continue }
+            assets()?.restoreEmptyAsset(at: fileURL, from: record)
+        }
+    }
+    
+    @discardableResult private func restoreEmptyAsset(at fileURL: URL, from record: CKRecord) -> Bool {
+        do {
+            guard try record.reconstructAsset(to: fileURL, onlyIfEmpty: true) else { return false }
+            addToChangeStreams(AssetChange(fileName: fileURL.lastPathComponent, initiatedLocally: false))
+            return true
+        } catch {
+            return false
         }
     }
 }
@@ -431,9 +494,21 @@ extension CKRecord {
     static let maxPartSize: Int64 = 50 * 1024 * 1024 // 50MB in bytes
     static let maxParts = 5
     
+    enum AssetContent { case present, empty, deleted, unknown }
+    
+    var assetContent: AssetContent {
+        if self[AssetRecordKey.deleted.string] as? Bool == true { return .deleted }
+        if self[AssetRecordKey.numberOfParts.string] != nil { return .present }
+        guard let asset = self[AssetRecordKey.asset.string] as? CKAsset else { return .empty }
+        guard let size = asset.fileURL?.fileSize else { return .unknown }
+        return size == 0 ? .empty : .present
+    }
+    
     func addAsset(_ fileURL: URL, tempDir: URL) throws {
         // Get file size - empty files will have size 0
         let fileSize = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? Int64 ?? 0
+        
+        guard fileSize <= Self.maxPartSize * Int64(Self.maxParts) else { throw CloudKitAssets.Error.assetTooLarge }
         
         // Clear any deletion marker
         self[AssetRecordKey.deleted.string] = false
@@ -473,15 +548,14 @@ extension CKRecord {
                 let fileName = fileURL.lastPathComponent
                 let partURL = tempDir.appendingPathComponent("\(fileName)_part\(partNumber)")
                 
-                let partHandle = try FileHandle(forWritingTo: partURL)
-                defer { try? partHandle.close() }
-                
                 // Read and write the part
                 let bytesToRead = Swift.min(Self.maxPartSize, fileSize - Int64(partNumber - 1) * Self.maxPartSize)
-                guard let data = try fileHandle.read(upToCount: Int(bytesToRead)) else {
-                    throw CloudKitAssets.Error.assetNotFound
+                try autoreleasepool {
+                    guard let data = try fileHandle.read(upToCount: Int(bytesToRead)), data.count == bytesToRead else {
+                        throw CloudKitAssets.Error.assetNotFound
+                    }
+                    try data.write(to: partURL)
                 }
-                try partHandle.write(contentsOf: data)
                 
                 // Add the part to the record
                 let partAsset = CKAsset(fileURL: partURL)
@@ -494,63 +568,69 @@ extension CKRecord {
         }
     }
     
-    func reconstructAsset(to destinationURL: URL) throws {
+    /// Replaces the file in one step, when the new one is complete. After an error the old file is still there.
+    func reconstructAsset(to destinationURL: URL, onlyIfEmpty: Bool = false) throws -> Bool {
+        let fileManager = FileManager.default
+        
         // Check if this record is marked for deletion
         if let isDeleted = self[AssetRecordKey.deleted.string] as? Bool, isDeleted {
-            try FileManager.default.removeItem(at: destinationURL)
-            return
+            try fileManager.removeItem(at: destinationURL)
+            return true
         }
         
-        // Check if this is a split asset
+        // Build the new file on the same volume
+        let tempDir = try fileManager.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: destinationURL, create: true)
+        defer { try? fileManager.removeItem(at: tempDir) }
+        let newURL = tempDir.appendingPathComponent("asset")
+        
         if let numberOfParts = self[AssetRecordKey.numberOfParts.string] as? Int {
-            // Create a temporary directory for the parts
-            let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try Data().write(to: newURL)
+            let outputHandle = try FileHandle(forWritingTo: newURL)
+            defer { try? outputHandle.close() }
             
-            defer {
-                // Clean up temp directory
-                try? FileManager.default.removeItem(at: tempDir)
-            }
-            
-            // Download all parts
-            var partURLs: [URL] = []
-            for partNumber in 1...numberOfParts {
+            for partNumber in 1...Swift.max(1, numberOfParts) {
                 guard let partAsset = self[AssetRecordKey.assetPart(partNumber).string] as? CKAsset,
                       let sourceURL = partAsset.fileURL else {
                     throw CloudKitAssets.Error.assetNotFound
                 }
-                
-                let partURL = tempDir.appendingPathComponent("part\(partNumber)")
-                try FileManager.default.copyItem(at: sourceURL, to: partURL)
-                partURLs.append(partURL)
+                try autoreleasepool {
+                    try outputHandle.write(contentsOf: Data(contentsOf: sourceURL))
+                }
             }
             
-            // Create the output file, even if it's empty
-            try Data().write(to: destinationURL, options: .atomic)
-            
-            // Combine parts into final file
-            let outputHandle = try FileHandle(forWritingTo: destinationURL)
-            defer { try? outputHandle.close() }
-            
-            for partURL in partURLs {
-                let partHandle = try FileHandle(forReadingFrom: partURL)
-                defer { try? partHandle.close() }
-                
-                guard let data = try partHandle.readToEnd() else {
-                    throw CloudKitAssets.Error.assetNotFound
-                }
-                try outputHandle.write(contentsOf: data)
+            if let totalSize = self[AssetRecordKey.totalSize.string] as? Int64, newURL.fileSize != totalSize {
+                throw CloudKitAssets.Error.assetNotFound
             }
         } else if let assetReference = self[AssetRecordKey.asset.string] as? CKAsset,
                   let sourceURL = assetReference.fileURL {
             // Handle single asset (under 50MB)
-            // Create an empty file first to ensure the destination exists
-            try Data().write(to: destinationURL, options: .atomic)
-            try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+            try fileManager.copyItem(at: sourceURL, to: newURL)
         } else {
             throw CloudKitAssets.Error.assetNotFound
         }
+        
+        #if !os(macOS)
+        // CloudKit's file can have a stricter protection class, and then it is not readable on a locked device
+        do {
+            let directory = try fileManager.attributesOfItem(atPath: destinationURL.deletingLastPathComponent().path)
+            let protection = directory[.protectionKey] ?? FileProtectionType.completeUntilFirstUserAuthentication
+            try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: newURL.path)
+        } catch {
+            Logger.exchange.error("Failed to set the file protection of an asset: \(error)")
+        }
+        #endif
+        
+        if onlyIfEmpty, !destinationURL.isEmptyFile { return false }
+        guard rename(newURL.path, destinationURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        return true
     }
+}
+
+private extension URL {
+    var fileSize: Int64? { try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64 }
+    
+    /// False if there is no file, or if its size is not known.
+    var isEmptyFile: Bool { fileSize == 0 }
 }
 
 #endif
