@@ -12,6 +12,7 @@ import Testing
     let staging = FileManager.default.temporaryDirectory.appending(component: "Staging-\(UUID().uuidString)")
     var assets: CloudKitAssets
     var fetched: [String] = []
+    var time = ContinuousClock.now
     var content: Data? { content(of: name) }
     
     init() throws {
@@ -38,14 +39,26 @@ import Testing
     
     /// The engine reports changed records.
     func receive(_ names: [String]? = nil, _ fetch: (String) throws -> CKRecord) async {
+        wait(.seconds(3600))
+        defer { wait(.seconds(3600)) }
         await assets.download(names ?? [name]) { self.fetched.append($0); return try fetch($0) }
     }
     
-    func retry(_ fetch: (String) throws -> CKRecord) async {
+    func wait(_ duration: Duration) {
+        time += duration
+        assets.now = { [time] in time }
+    }
+    
+    /// A sync, one hour after the last one.
+    func retry(after duration: Duration = .seconds(3600), _ fetch: (String) throws -> CKRecord) async {
+        wait(duration)
         await CloudKitAssets.retryDownloads(of: { self.assets }) { self.fetched.append($0); return try fetch($0) }
     }
     
-    func relaunch() throws { assets = try CloudKitAssets(rootDirectory: root, configuration: .local) }
+    func relaunch() throws {
+        assets = try CloudKitAssets(rootDirectory: root, configuration: .local)
+        wait(.zero)
+    }
     
     /// How often the file is fetched in two syncs and after a new launch.
     func fetchCounts(_ fetch: (String) throws -> CKRecord) async throws -> [Int] {
@@ -200,6 +213,39 @@ import Testing
         #expect(content == audio)
     }
     
+    // MARK: Accounts
+    
+    static let user = CKRecord.ID(recordName: "user"), other = CKRecord.ID(recordName: "other")
+    
+    /// The next account must not be asked for these files.
+    @Test(arguments: [CKSyncEngine.Event.AccountChange.ChangeType.signOut(previousUser: user), .switchAccounts(previousUser: user, currentUser: other)])
+    func accountThatLeavesEndsItsDownloads(change: CKSyncEngine.Event.AccountChange.ChangeType) async throws {
+        try audio.write(to: root.appending(component: "good"))
+        await receive([name, "good"]) { _ in throw CKError(.networkUnavailable) }
+        await retry { _ in
+            self.assets.handleAccountChange(change)
+            return try self.record(Data("old account".utf8))
+        }
+        #expect(content == nil)
+        #expect(content(of: "good") == audio)
+        #expect(try await fetchCounts { _ in try self.record(self.audio) } == [0, 0, 0])
+        // After a sign-in the engine reports all files again
+        assets.handleAccountChange(.signIn(currentUser: Self.user))
+        await receive { _ in throw CKError(.networkFailure) }
+        await retry { _ in try self.record(self.audio) }
+        #expect(content == audio)
+        #expect(content(of: "good") == audio)
+    }
+    
+    /// The engine can report it at the first launch too.
+    @Test func signInKeepsTheDownloads() async throws {
+        await receive { _ in throw CKError(.networkFailure) }
+        assets.handleAccountChange(.signIn(currentUser: Self.user))
+        try relaunch()
+        await retry { _ in try self.record(self.audio) }
+        #expect(content == audio)
+    }
+    
     // MARK: The end of the retries
     
     @Test(arguments: [CKError.Code.unknownItem, .zoneNotFound, .userDeletedZone]) func recordThatIsGoneIsNotFetchedAgain(code: CKError.Code) async throws {
@@ -227,6 +273,34 @@ import Testing
         await receive(["a", "b", "c"]) { _ in throw CKError(.networkUnavailable) }
         #expect(fetched == ["a"])
         #expect(try await fetchCounts { _ in throw CKError(.networkUnavailable) } == [1, 1, 1])
+    }
+    
+    /// A sync can come each minute, and each try can download most of a large file again.
+    @Test func lostConnectionIsTriedLessAndLessOften() async throws {
+        let fails = { (_: String) throws -> CKRecord in throw CKError(.networkFailure) }
+        wait(.zero)
+        await assets.download([name]) { try fails($0) }
+        for isAfterLaunch in [false, true] {
+            if isAfterLaunch { try relaunch() }
+            var minutes: [Int] = []
+            fetched = []
+            for minute in 0..<600 {
+                let count = fetched.count
+                await retry(after: minute == 0 ? .zero : .seconds(60), fails)
+                if fetched.count > count { minutes.append(minute) }
+            }
+            #expect(minutes == (isAfterLaunch ? [0, 1, 6, 36] : [1, 6, 36]))
+        }
+        try relaunch()
+        await retry { _ in try self.record(self.audio) }
+        #expect(content == audio)
+    }
+    
+    @Test func newerChangeDoesNotWait() async throws {
+        await receive { _ in throw CKError(.internalError) }
+        await receive { _ in throw CKError(.networkUnavailable) }
+        await retry(after: .zero) { _ in try self.record(self.audio) }
+        #expect(content == audio)
     }
     
     /// For example a full disk. It must not download a large file in each sync.

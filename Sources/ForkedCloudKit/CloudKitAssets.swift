@@ -77,7 +77,11 @@ public final class CloudKitAssets: @unchecked Sendable {
     /// names are also on disk until the download is done.
     private var downloads: [String: Int] = [:]
     private var lastDownloadNumber = 0
-    private var downloadsForNextLaunch: Set<String> = []
+    /// How often a download failed since the launch, and when it can be tried again. Without a time, at the next launch.
+    private var failures: [String: (count: Int, nextTry: ContinuousClock.Instant?)] = [:]
+    /// Each try can download most of a large file again. After these waits, it is tried at the next launch.
+    private static let waitsAfterLostConnection: [Duration] = [.seconds(60), .seconds(5 * 60), .seconds(30 * 60)]
+    var now: () -> ContinuousClock.Instant = { .now } // Tests change it
     private var isRetryingDownloads = false
     
     private typealias StreamID = UInt64
@@ -379,23 +383,7 @@ extension CloudKitAssets: CKSyncEngineDelegate {
             try? JSONEncoder().encode(event.stateSerialization).write(to: stateURL, options: .atomic)
             
         case .accountChange(let event):
-            switch event.changeType {
-            case .signIn, .switchAccounts:
-                // When signing in or switching accounts, remove the old state file
-                // since it's specific to the previous account
-                try? FileManager.default.removeItem(at: stateURL)
-                
-                // Upload all local files
-                uploadAllLocalFiles()
-            case .signOut:
-                // When signing out, we keep both local files and CloudKit assets
-                // This allows other devices to access the assets when they sign in
-                // Remove the state file since it's specific to the previous account
-                try? FileManager.default.removeItem(at: stateURL)
-                break
-            @unknown default:
-                break
-            }
+            handleAccountChange(event.changeType)
             
         case .fetchedRecordZoneChanges(let event):
             guard case .cloudKit(_, let zoneName, _) = configuration else { break }
@@ -420,6 +408,35 @@ extension CloudKitAssets: CKSyncEngineDelegate {
                 cleanupTempFilesForRecord(recordSave)
             }
             
+        default:
+            break
+        }
+    }
+    
+    func handleAccountChange(_ change: CKSyncEngine.Event.AccountChange.ChangeType) {
+        switch change {
+        case .signIn, .switchAccounts:
+            // When signing in or switching accounts, remove the old state file
+            // since it's specific to the previous account
+            try? FileManager.default.removeItem(at: stateURL)
+            
+            // Upload all local files
+            uploadAllLocalFiles()
+        case .signOut:
+            // When signing out, we keep both local files and CloudKit assets
+            // This allows other devices to access the assets when they sign in
+            // Remove the state file since it's specific to the previous account
+            try? FileManager.default.removeItem(at: stateURL)
+            break
+        @unknown default:
+            break
+        }
+        
+        switch change {
+        case .signOut, .switchAccounts:
+            // These are files of the previous account. After a sign-in the engine reports all files again,
+            // but only without the state file, so that is removed first.
+            endAllDownloads()
         default:
             break
         }
@@ -538,7 +555,7 @@ extension CloudKitAssets {
             for fileName in fileNames {
                 lastDownloadNumber += 1
                 downloads[fileName] = lastDownloadNumber
-                downloadsForNextLaunch.remove(fileName)
+                failures[fileName] = nil
             }
             if !fileNames.isEmpty { saveDownloads() }
             return downloads
@@ -568,14 +585,14 @@ extension CloudKitAssets {
             if assets.use(record, isCurrent: { assets.isCurrentDownload(fileName, number) }) {
                 assets.endDownload(of: fileName, number: number)
             } else {
-                assets.waitForNextLaunch(fileName, number)
+                assets.addFailure(of: fileName, number)
             }
         } catch let error as CKError where [.unknownItem, .zoneNotFound, .userDeletedZone].contains(error.code) {
             assets()?.endDownload(of: fileName, number: number)
         } catch {
             Logger.exchange.error("Failed to download an asset: \(fileName) \(error)")
             if error.stopsAllDownloads { return false }
-            if !error.isLostConnection { assets()?.waitForNextLaunch(fileName, number) }
+            assets()?.addFailure(of: fileName, number, isLostConnection: error.isLostConnection)
         }
         return true
     }
@@ -585,7 +602,11 @@ extension CloudKitAssets {
         serialize {
             guard !isRetryingDownloads else { return nil }
             isRetryingDownloads = true
-            return downloads.filter { !downloadsForNextLaunch.contains($0.key) }.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+            let now = now()
+            return downloads.filter { download in
+                guard let failure = failures[download.key] else { return true }
+                return failure.nextTry.map { $0 <= now } ?? false
+            }.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
         }
     }
     
@@ -593,8 +614,13 @@ extension CloudKitAssets {
     
     private func isCurrentDownload(_ fileName: String, _ number: Int) -> Bool { serialize { downloads[fileName] == number } }
     
-    private func waitForNextLaunch(_ fileName: String, _ number: Int) {
-        serialize { if downloads[fileName] == number { downloadsForNextLaunch.insert(fileName) } }
+    private func addFailure(of fileName: String, _ number: Int, isLostConnection: Bool = false) {
+        serialize {
+            guard downloads[fileName] == number else { return }
+            let count = failures[fileName]?.count ?? 0
+            let wait = isLostConnection && count < Self.waitsAfterLostConnection.count ? Self.waitsAfterLostConnection[count] : nil
+            failures[fileName] = (count + 1, wait.map { now() + $0 })
+        }
     }
     
     /// Without a number it always ends. With a number it does not end when there is a newer change.
@@ -602,6 +628,16 @@ extension CloudKitAssets {
         serialize {
             guard let current = downloads[fileName], number == nil || number == current else { return }
             downloads[fileName] = nil
+            failures[fileName] = nil
+            saveDownloads()
+        }
+    }
+    
+    private func endAllDownloads() {
+        serialize {
+            guard !downloads.isEmpty else { return }
+            downloads = [:]
+            failures = [:]
             saveDownloads()
         }
     }
