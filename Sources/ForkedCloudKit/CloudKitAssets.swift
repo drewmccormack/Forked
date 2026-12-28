@@ -61,6 +61,8 @@ public final class CloudKitAssets: @unchecked Sendable {
 
     private static let stateFileName = "_CloudKitAssets_State.json"
     private static let tempDirName = "_CloudKitAssets_Temp"
+    /// Hidden, so that earlier versions do not take it for an asset.
+    private static let downloadsFileName = ".CloudKitAssets_Downloads.json"
     private static let maxTotalSize: Int64 = 250 * 1024 * 1024 // 250MB in bytes
 
     public let recordType: CKRecord.RecordType = "ForkedAsset"
@@ -69,6 +71,13 @@ public final class CloudKitAssets: @unchecked Sendable {
     private let stateURL: URL
     private let tempDirURL: URL
     private let lock = NSRecursiveLock()
+    
+    /// The files to download, each with the number of its last change. The engine reports a change only once, so the
+    /// names are also on disk until the download is done.
+    private var downloads: [String: Int] = [:]
+    private var lastDownloadNumber = 0
+    private var downloadsForNextLaunch: Set<String> = []
+    private var isRetryingDownloads = false
     
     private typealias StreamID = UInt64
     private var nextStreamID: StreamID = 0
@@ -89,6 +98,10 @@ public final class CloudKitAssets: @unchecked Sendable {
         // Clean temp directory by removing and recreating it
         try? FileManager.default.removeItem(at: tempDirURL)
         try FileManager.default.createDirectory(at: tempDirURL, withIntermediateDirectories: true)
+        
+        if let data = try? Data(contentsOf: downloadsURL), let names = try? JSONDecoder().decode([String].self, from: data) {
+            for name in names { downloads[name] = 0 }
+        }
         
         if case .cloudKit(_, _, let syncImmediately) = configuration, syncImmediately {
             startSyncing()
@@ -131,11 +144,13 @@ public final class CloudKitAssets: @unchecked Sendable {
             uploadAllLocalFiles()
         }
         
-        // Earlier versions could make downloaded files empty
         Task { [weak self] in
-            await Self.restoreEmptyAssets(of: { self }) { fileName in
+            let fetch = { (fileName: String) in
                 try await container.privateCloudDatabase.record(for: CKRecord.ID(recordName: fileName, zoneID: zoneID))
             }
+            await Self.retryDownloads(of: { self }, fetch: fetch)
+            // Earlier versions could make downloaded files empty
+            await Self.restoreEmptyAssets(of: { self }, fetch: fetch)
         }
     }
     
@@ -185,13 +200,16 @@ public final class CloudKitAssets: @unchecked Sendable {
         let targetFileName = fileName ?? sourceFileName
         let assetURL = rootDirectory.appendingPathComponent(targetFileName)
         
-        // Check if asset already exists
-        if FileManager.default.fileExists(atPath: assetURL.path) {
-            throw Error.assetAlreadyExists
+        try serialize {
+            // Check if asset already exists
+            if FileManager.default.fileExists(atPath: assetURL.path) {
+                throw Error.assetAlreadyExists
+            }
+            
+            // Copy file to our directory
+            try FileManager.default.copyItem(at: fileURL, to: assetURL)
+            endDownload(of: targetFileName)
         }
-        
-        // Copy file to our directory
-        try FileManager.default.copyItem(at: fileURL, to: assetURL)
         
         // Create metadata record
         if case .cloudKit(_, let zoneName, _) = configuration {
@@ -218,13 +236,16 @@ public final class CloudKitAssets: @unchecked Sendable {
         
         let assetURL = rootDirectory.appendingPathComponent(fileName)
         
-        // Check if asset already exists
-        if FileManager.default.fileExists(atPath: assetURL.path) {
-            throw Error.assetAlreadyExists
+        try serialize {
+            // Check if asset already exists
+            if FileManager.default.fileExists(atPath: assetURL.path) {
+                throw Error.assetAlreadyExists
+            }
+            
+            // Write data to file
+            try data.write(to: assetURL, options: .atomic)
+            endDownload(of: fileName)
         }
-        
-        // Write data to file
-        try data.write(to: assetURL, options: .atomic)
         
         // Create metadata record
         if case .cloudKit(_, let zoneName, _) = configuration {
@@ -270,8 +291,11 @@ public final class CloudKitAssets: @unchecked Sendable {
             deleteStateFileIfLocalOnly()
         }
         
-        // Delete local file
-        try? FileManager.default.removeItem(at: assetURL)
+        // Delete local file. A download that failed before must not bring it back.
+        serialize {
+            endDownload(of: fileName)
+            try? FileManager.default.removeItem(at: assetURL)
+        }
         
         // Notify of local change
         addToChangeStreams(AssetChange(fileName: fileName, initiatedLocally: true))
@@ -373,15 +397,19 @@ extension CloudKitAssets: CKSyncEngineDelegate {
             }
             
         case .fetchedRecordZoneChanges(let event):
-            for modification in event.modifications {
-                let fileName = modification.record.recordID.recordName
-                // Handle new, modified, or deleted asset
-                if case .cloudKit(_, let zoneName, _) = configuration {
-                    let zoneID = CKRecordZone.ID(zoneName: zoneName)
-                    let recordID = CKRecord.ID(recordName: fileName, zoneID: zoneID)
-                    if let asset = try? await engine?.database.record(for: recordID) {
-                        use(asset)
-                    }
+            guard case .cloudKit(_, let zoneName, _) = configuration else { break }
+            let zoneID = CKRecordZone.ID(zoneName: zoneName)
+            await download(event.modifications.map { $0.record.recordID.recordName }) { fileName in
+                try await syncEngine.database.record(for: CKRecord.ID(recordName: fileName, zoneID: zoneID))
+            }
+            
+        case .didFetchChanges:
+            guard case .cloudKit(_, let zoneName, _) = configuration else { break }
+            let zoneID = CKRecordZone.ID(zoneName: zoneName)
+            let database = syncEngine.database
+            Task { [weak self] in
+                await Self.retryDownloads(of: { self }) { fileName in
+                    try await database.record(for: CKRecord.ID(recordName: fileName, zoneID: zoneID))
                 }
             }
             
@@ -422,13 +450,22 @@ extension CloudKitAssets: CKSyncEngineDelegate {
         do { return .success(try await database.record(for: recordID)) } catch { return .failure(error) }
     }
     
-    /// Applies a record from iCloud to the local file.
-    func use(_ record: CKRecord) {
+    /// Applies a record from iCloud to the local file, if `isCurrent` is still true at the end.
+    /// - Returns: false when the content is in iCloud, but could not be stored here.
+    @discardableResult func use(_ record: CKRecord, isCurrent: () -> Bool = { true }) -> Bool {
         let fileName = record.recordID.recordName
         let fileURL = rootDirectory.appendingPathComponent(fileName)
-        if record.assetContent == .empty, FileManager.default.fileExists(atPath: fileURL.path), !fileURL.isEmptyFile { return }
-        _ = try? record.reconstructAsset(to: fileURL)
+        if record.assetContent == .empty, FileManager.default.fileExists(atPath: fileURL.path), !fileURL.isEmptyFile { return true }
+        var isDone = true
+        do {
+            guard try record.reconstructAsset(to: fileURL, lock: lock, if: isCurrent) else { return true }
+        } catch {
+            Logger.exchange.error("Failed to store an asset: \(fileName) \(error)")
+            // There is nothing to store, or the file to delete is not there
+            isDone = record.assetContent == .empty || (record.assetContent == .deleted && !FileManager.default.fileExists(atPath: fileURL.path))
+        }
         addToChangeStreams(AssetChange(fileName: fileName, initiatedLocally: false))
+        return isDone
     }
     
     /// The record to send for a file, or `nil` to send nothing now.
@@ -479,13 +516,115 @@ extension CloudKitAssets: CKSyncEngineDelegate {
     
     @discardableResult private func restoreEmptyAsset(at fileURL: URL, from record: CKRecord) -> Bool {
         do {
-            guard try record.reconstructAsset(to: fileURL, onlyIfEmpty: true) else { return false }
+            guard try record.reconstructAsset(to: fileURL, lock: lock, if: { fileURL.isEmptyFile }) else { return false }
             addToChangeStreams(AssetChange(fileName: fileURL.lastPathComponent, initiatedLocally: false))
             return true
         } catch {
             return false
         }
     }
+}
+
+// MARK: Downloads that failed
+
+@available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
+extension CloudKitAssets {
+    private var downloadsURL: URL { rootDirectory.appendingPathComponent(Self.downloadsFileName) }
+    
+    /// Downloads files that changed in iCloud. What fails is done again by `retryDownloads`.
+    func download(_ fileNames: [String], fetch: (String) async throws -> CKRecord) async {
+        let numbers = serialize {
+            for fileName in fileNames {
+                lastDownloadNumber += 1
+                downloads[fileName] = lastDownloadNumber
+                downloadsForNextLaunch.remove(fileName)
+            }
+            if !fileNames.isEmpty { saveDownloads() }
+            return downloads
+        }
+        for fileName in fileNames {
+            guard let number = numbers[fileName] else { continue }
+            guard await Self.download(fileName, number: number, for: { self }, fetch: fetch) else { return }
+        }
+    }
+    
+    /// Does the downloads that failed before. It ends when `assets` is gone, because another object can then use the
+    /// same directory.
+    static func retryDownloads(of assets: () -> CloudKitAssets?, fetch: (String) async throws -> CKRecord) async {
+        guard let waiting = assets()?.startRetry() else { return }
+        for (fileName, number) in waiting {
+            guard await download(fileName, number: number, for: assets, fetch: fetch) else { break }
+        }
+        assets()?.endRetry()
+    }
+    
+    /// - Returns: false when other downloads would fail too.
+    private static func download(_ fileName: String, number: Int, for assets: () -> CloudKitAssets?, fetch: (String) async throws -> CKRecord) async -> Bool {
+        guard assets()?.isCurrentDownload(fileName, number) == true else { return assets() != nil }
+        do {
+            let record = try await fetch(fileName)
+            guard let assets = assets() else { return false }
+            if assets.use(record, isCurrent: { assets.isCurrentDownload(fileName, number) }) {
+                assets.endDownload(of: fileName, number: number)
+            } else {
+                assets.waitForNextLaunch(fileName, number)
+            }
+        } catch let error as CKError where [.unknownItem, .zoneNotFound, .userDeletedZone].contains(error.code) {
+            assets()?.endDownload(of: fileName, number: number)
+        } catch {
+            Logger.exchange.error("Failed to download an asset: \(fileName) \(error)")
+            if error.stopsAllDownloads { return false }
+            if !error.isLostConnection { assets()?.waitForNextLaunch(fileName, number) }
+        }
+        return true
+    }
+    
+    /// - Returns: `nil` when a retry is busy.
+    private func startRetry() -> [(String, Int)]? {
+        serialize {
+            guard !isRetryingDownloads else { return nil }
+            isRetryingDownloads = true
+            return downloads.filter { !downloadsForNextLaunch.contains($0.key) }.sorted { $0.key < $1.key }.map { ($0.key, $0.value) }
+        }
+    }
+    
+    private func endRetry() { serialize { isRetryingDownloads = false } }
+    
+    private func isCurrentDownload(_ fileName: String, _ number: Int) -> Bool { serialize { downloads[fileName] == number } }
+    
+    private func waitForNextLaunch(_ fileName: String, _ number: Int) {
+        serialize { if downloads[fileName] == number { downloadsForNextLaunch.insert(fileName) } }
+    }
+    
+    /// Without a number it always ends. With a number it does not end when there is a newer change.
+    private func endDownload(of fileName: String, number: Int? = nil) {
+        serialize {
+            guard let current = downloads[fileName], number == nil || number == current else { return }
+            downloads[fileName] = nil
+            saveDownloads()
+        }
+    }
+    
+    private func saveDownloads() {
+        do {
+            try JSONEncoder().encode(downloads.keys.sorted()).write(to: downloadsURL, options: .atomic)
+        } catch {
+            Logger.exchange.error("Failed to save the list of asset downloads: \(error)")
+        }
+    }
+}
+
+@available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
+private extension Swift.Error {
+    /// Without a network or an account, or when iCloud asks to wait.
+    var stopsAllDownloads: Bool {
+        guard let error = self as? CKError else { return self is CancellationError }
+        return [.networkUnavailable, .serviceUnavailable, .requestRateLimited, .zoneBusy, .notAuthenticated,
+                .accountTemporarilyUnavailable, .operationCancelled].contains(error.code)
+    }
+    
+    /// A large file can fail on a weak network when others do not.
+    var isLostConnection: Bool { (self as? CKError)?.code == .networkFailure || self is URLError }
 }
 
 @available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
@@ -568,13 +707,18 @@ extension CKRecord {
     }
     
     /// Replaces the file in one step, when the new one is complete. After an error the old file is still there.
-    func reconstructAsset(to destinationURL: URL, onlyIfEmpty: Bool = false) throws -> Bool {
+    /// Only that step is done with the lock, and only if `condition` is true then.
+    /// - Returns: false when nothing changed.
+    func reconstructAsset(to destinationURL: URL, lock: NSRecursiveLock, if condition: () -> Bool) throws -> Bool {
         let fileManager = FileManager.default
         
         // Check if this record is marked for deletion
         if let isDeleted = self[AssetRecordKey.deleted.string] as? Bool, isDeleted {
-            try fileManager.removeItem(at: destinationURL)
-            return true
+            return try lock.withLock {
+                guard condition() else { return false }
+                try fileManager.removeItem(at: destinationURL)
+                return true
+            }
         }
         
         // Build the new file on the same volume
@@ -619,9 +763,11 @@ extension CKRecord {
         }
         #endif
         
-        if onlyIfEmpty, !destinationURL.isEmptyFile { return false }
-        guard rename(newURL.path, destinationURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-        return true
+        return try lock.withLock {
+            guard condition() else { return false }
+            guard rename(newURL.path, destinationURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            return true
+        }
     }
 }
 
