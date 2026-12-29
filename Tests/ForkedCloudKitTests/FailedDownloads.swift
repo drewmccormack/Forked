@@ -337,7 +337,7 @@ import Testing
     @Test func retryEndsWithTheObject() async throws {
         await receive(["a", "b"]) { _ in throw CKError(.networkUnavailable) }
         var other: CloudKitAssets? = try CloudKitAssets(rootDirectory: root, configuration: .local)
-        weak let isAlive = other
+        weak var isAlive = other
         await CloudKitAssets.retryDownloads(of: { [weak other] in other }) {
             self.fetched.append($0)
             other = nil

@@ -651,6 +651,7 @@ extension CloudKitAssets {
     }
 }
 
+@available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
 private extension Swift.Error {
     /// Without a network or an account, or when iCloud asks to wait.
     var stopsAllDownloads: Bool {
