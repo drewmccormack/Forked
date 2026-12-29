@@ -12,6 +12,7 @@ import Testing
     let staging = FileManager.default.temporaryDirectory.appending(component: "Staging-\(UUID().uuidString)")
     var assets: CloudKitAssets
     var fetched: [String] = []
+    var pendingSaves: [Bool] = [] // See `DeletedFiles.swift`
     var time = ContinuousClock.now
     var content: Data? { content(of: name) }
     
