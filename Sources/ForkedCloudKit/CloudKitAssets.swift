@@ -64,6 +64,7 @@ public final class CloudKitAssets: @unchecked Sendable {
     private static let tempDirName = "_CloudKitAssets_Temp"
     /// Hidden, so that earlier versions do not take it for an asset.
     private static let downloadsFileName = ".CloudKitAssets_Downloads.json"
+    private static let versionsFileName = ".CloudKitAssets_Versions.json"
     private static let maxTotalSize: Int64 = 250 * 1024 * 1024 // 250MB in bytes
 
     public let recordType: CKRecord.RecordType = "ForkedAsset"
@@ -83,6 +84,19 @@ public final class CloudKitAssets: @unchecked Sendable {
     private static let waitsAfterLostConnection: [Duration] = [.seconds(60), .seconds(5 * 60), .seconds(30 * 60)]
     var now: () -> ContinuousClock.Instant = { .now } // Tests change it
     private var isRetryingDownloads = false
+    
+    private struct Versions: Codable, Equatable {
+        /// The change tag in iCloud of each file, as far as this device knows it.
+        var tags: [String: String] = [:]
+        /// The files that were deleted here, until iCloud has that. Each with the change tag that it had, or an empty string
+        /// when that is not known. iCloud can still have this version, or a newer one from another device, which must stay.
+        var deletes: [String: String] = [:]
+    }
+    private var versions = Versions()
+    /// What iCloud has, from saves that failed because of that. For when the record cannot be fetched before the next try.
+    private var conflicts: [String: CKRecord] = [:]
+    var changeTag: (CKRecord) -> String? = { $0.recordChangeTag } // Tests change it
+    var didChangePendingSave: ((CKRecord.ID, _ isAdded: Bool) -> Void)? // For tests, which have no engine
     
     private typealias StreamID = UInt64
     private var nextStreamID: StreamID = 0
@@ -106,6 +120,9 @@ public final class CloudKitAssets: @unchecked Sendable {
         
         if let data = try? Data(contentsOf: downloadsURL), let names = try? JSONDecoder().decode([String].self, from: data) {
             for name in names { downloads[name] = 0 }
+        }
+        if let data = try? Data(contentsOf: versionsURL), let saved = try? JSONDecoder().decode(Versions.self, from: data) {
+            versions = saved
         }
         
         if case .cloudKit(_, _, let syncImmediately) = configuration, syncImmediately {
@@ -148,6 +165,7 @@ public final class CloudKitAssets: @unchecked Sendable {
         if isFirstSync {
             uploadAllLocalFiles()
         }
+        addOpenDeletes(in: zoneID)
         
         Task { [weak self] in
             let fetch = { (fileName: String) in
@@ -277,29 +295,23 @@ public final class CloudKitAssets: @unchecked Sendable {
         
         let assetURL = rootDirectory.appendingPathComponent(fileName)
         
-        // Create a record with deletion marker and clear all asset properties
-        if case .cloudKit(_, let zoneName, _) = configuration {
-            let zoneID = CKRecordZone.ID(zoneName: zoneName)
-            let recordID = CKRecord.ID(recordName: fileName, zoneID: zoneID)
-            let record = CKRecord(recordType: recordType, recordID: recordID)
-            record[AssetRecordKey.deleted.string] = true
-            record[AssetRecordKey.asset.string] = nil
-            record[AssetRecordKey.numberOfParts.string] = nil
-            record[AssetRecordKey.totalSize.string] = nil
-            for partNumber in 1...CKRecord.maxParts {
-                record[AssetRecordKey.assetPart(partNumber).string] = nil
-            }
-            
-            // Add to sync engine
-            engine!.state.add(pendingRecordZoneChanges: [.saveRecord(recordID)])
-        } else {
-            deleteStateFileIfLocalOnly()
-        }
-        
-        // Delete local file. A download that failed before must not bring it back.
+        // One step, because the engine can ask for the record, and a download can end, at any time
         serialize {
+            if engine != nil || didChangePendingSave != nil, versions.deletes[fileName] == nil {
+                changeVersions { $0.deletes[fileName] = $0.tags[fileName] ?? "" }
+            }
+            conflicts[fileName] = nil // Can be of an earlier version than this delete
+            // A download that failed before must not bring it back
             endDownload(of: fileName)
             try? FileManager.default.removeItem(at: assetURL)
+            
+            if case .cloudKit(_, let zoneName, _) = configuration {
+                // The engine asks for the record later, and `recordForUpload` marks it as deleted
+                setPendingSave(of: CKRecord.ID(recordName: fileName, zoneID: CKRecordZone.ID(zoneName: zoneName)), true)
+            } else {
+                deleteStateFileIfLocalOnly()
+                setPendingSave(of: CKRecord.ID(recordName: fileName), true)
+            }
         }
         
         // Notify of local change
@@ -388,6 +400,7 @@ extension CloudKitAssets: CKSyncEngineDelegate {
         case .fetchedRecordZoneChanges(let event):
             guard case .cloudKit(_, let zoneName, _) = configuration else { break }
             let zoneID = CKRecordZone.ID(zoneName: zoneName)
+            noteEvent(of: event.modifications.map(\.record))
             await download(event.modifications.map { $0.record.recordID.recordName }) { fileName in
                 try await syncEngine.database.record(for: CKRecord.ID(recordName: fileName, zoneID: zoneID))
             }
@@ -404,6 +417,10 @@ extension CloudKitAssets: CKSyncEngineDelegate {
             
         case .sentRecordZoneChanges(let event):
             // Clean up temp files for records that were successfully saved
+            noteSaves(of: event.savedRecords)
+            for failedSave in event.failedRecordSaves {
+                handleFailedSave(of: failedSave.record.recordID, error: failedSave.error)
+            }
             for recordSave in event.savedRecords {
                 cleanupTempFilesForRecord(recordSave)
             }
@@ -437,6 +454,9 @@ extension CloudKitAssets: CKSyncEngineDelegate {
             // These are files of the previous account. After a sign-in the engine reports all files again,
             // but only without the state file, so that is removed first.
             endAllDownloads()
+            // The tags too. Last, because a download notes them.
+            serialize { conflicts = [:] }
+            changeVersions { $0 = Versions() }
         default:
             break
         }
@@ -491,9 +511,17 @@ extension CloudKitAssets: CKSyncEngineDelegate {
     /// without a network the engine tries again.
     func recordForUpload(_ recordID: CKRecord.ID, existing: Result<CKRecord, Swift.Error>) -> CKRecord? {
         let assetURL = rootDirectory.appendingPathComponent(recordID.recordName)
-        let record = (try? existing.get()) ?? CKRecord(recordType: recordType, recordID: recordID)
+        var record = (try? existing.get()) ?? CKRecord(recordType: recordType, recordID: recordID)
         
-        guard FileManager.default.fileExists(atPath: assetURL.path) else {
+        var markAsDeleted = false
+        let isMissing = serialize {
+            guard !FileManager.default.fileExists(atPath: assetURL.path) else { return false }
+            if case .failure = existing, let conflict = conflicts[recordID.recordName]?.copy() as? CKRecord { record = conflict }
+            markAsDeleted = mayDelete(record)
+            return true
+        }
+        if isMissing {
+            guard markAsDeleted else { return nil }
             record[AssetRecordKey.deleted.string] = true
             return record
         }
@@ -543,6 +571,120 @@ extension CloudKitAssets: CKSyncEngineDelegate {
     }
 }
 
+// MARK: Versions in iCloud
+
+@available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
+extension CloudKitAssets {
+    private var versionsURL: URL { rootDirectory.appendingPathComponent(Self.versionsFileName) }
+    
+    private func changeVersions(_ change: (inout Versions) -> Void) {
+        serialize {
+            let old = versions
+            change(&versions)
+            guard versions != old else { return }
+            do {
+                try JSONEncoder().encode(versions).write(to: versionsURL, options: .atomic)
+            } catch {
+                Logger.exchange.error("Failed to save the versions of the assets: \(error)")
+            }
+        }
+    }
+    
+    func noteTags(of records: [CKRecord]) {
+        changeVersions { versions in
+            for record in records {
+                versions.tags[record.recordID.recordName] = record.assetContent == .deleted ? nil : changeTag(record)
+            }
+        }
+    }
+    
+    /// The engine reports records. A file that is here still has the earlier version, until the new one is stored. A delete is
+    /// of the version that is here.
+    func noteEvent(of records: [CKRecord]) {
+        serialize {
+            noteTags(of: records.filter { !isHere($0.recordID.recordName) })
+        }
+    }
+    
+    /// The app can have stopped after a file was deleted, and before the state of the engine was saved. Not for a delete of an
+    /// unknown version: nothing would tell that another device added the file again since then.
+    func addOpenDeletes(in zoneID: CKRecordZone.ID) {
+        serialize {
+            for (fileName, tag) in versions.deletes where !tag.isEmpty && !isHere(fileName) {
+                setPendingSave(of: CKRecord.ID(recordName: fileName, zoneID: zoneID), true)
+            }
+        }
+    }
+    
+    private func isHere(_ fileName: String) -> Bool {
+        FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent(fileName).path)
+    }
+    
+    /// Our own saves arrived.
+    func noteSaves(of records: [CKRecord]) {
+        serialize {
+            noteTags(of: records)
+            for record in records { conflicts[record.recordID.recordName] = nil }
+            changeVersions { versions in
+                for record in records {
+                    let fileName = record.recordID.recordName
+                    guard versions.deletes[fileName] != nil else { continue }
+                    if isHere(fileName) || record.assetContent == .deleted {
+                        versions.deletes[fileName] = nil
+                    } else {
+                        // This upload arrived after the file was deleted. It is the version to delete.
+                        versions.deletes[fileName] = changeTag(record) ?? ""
+                        setPendingSave(of: record.recordID, true)
+                    }
+                }
+            }
+        }
+    }
+    
+    /// The engine does not repeat a save after a conflict. A delete is tried again, and then compared with what iCloud has.
+    /// Without that record, the next try could fail in the same way, again and again.
+    func handleFailedSave(of recordID: CKRecord.ID, error: CKError) {
+        serialize {
+            guard error.code == .serverRecordChanged, let deleted = versions.deletes[recordID.recordName], !deleted.isEmpty, let serverRecord = error.serverRecord else { return }
+            conflicts[recordID.recordName] = serverRecord
+            setPendingSave(of: recordID, true)
+        }
+    }
+    
+    /// Whether a file that is not here can be marked as deleted in iCloud. If not, it is downloaded at the next sync.
+    /// Another device can have saved it after it was deleted here. A change tag gives no order, but any other version than the
+    /// deleted one is kept. A file that comes back is better than one that is gone. Call this with the lock held.
+    private func mayDelete(_ record: CKRecord) -> Bool {
+        let fileName = record.recordID.recordName
+        if let deleted = versions.deletes[fileName] {
+            guard record.assetContent != .deleted, !deleted.isEmpty, let tag = changeTag(record), tag != deleted else { return true }
+            lastDownloadNumber += 1
+            downloads[fileName] = lastDownloadNumber
+            failures[fileName] = nil
+            saveDownloads() // First, so the file is not forgotten if the app stops here
+            cancelDelete(of: record.recordID)
+            return false
+        }
+        // The file is on its way to this device, so it is not deleted here
+        guard downloads[fileName] != nil else { return true }
+        setPendingSave(of: record.recordID, false)
+        return false
+    }
+    
+    private func cancelDelete(of recordID: CKRecord.ID) {
+        guard versions.deletes[recordID.recordName] != nil else { return }
+        conflicts[recordID.recordName] = nil
+        changeVersions { $0.deletes[recordID.recordName] = nil }
+        if !isHere(recordID.recordName) { setPendingSave(of: recordID, false) } // Else it is the save of a new file
+    }
+    
+    private func setPendingSave(of recordID: CKRecord.ID, _ isPending: Bool) {
+        let change = CKSyncEngine.PendingRecordZoneChange.saveRecord(recordID)
+        if isPending { engine?.state.add(pendingRecordZoneChanges: [change]) } else { engine?.state.remove(pendingRecordZoneChanges: [change]) }
+        didChangePendingSave?(recordID, isPending)
+    }
+}
+
 // MARK: Downloads that failed
 
 @available(iOS 17.0, tvOS 17.0, watchOS 10.0, macOS 14.0, *)
@@ -582,8 +724,9 @@ extension CloudKitAssets {
         do {
             let record = try await fetch(fileName)
             guard let assets = assets() else { return false }
+            guard assets.prepareToStore(record, number: number) else { return true }
             if assets.use(record, isCurrent: { assets.isCurrentDownload(fileName, number) }) {
-                assets.endDownload(of: fileName, number: number)
+                assets.finishDownload(of: record, number: number)
             } else {
                 assets.addFailure(of: fileName, number)
             }
@@ -595,6 +738,29 @@ extension CloudKitAssets {
             assets()?.addFailure(of: fileName, number, isLostConnection: error.isLostConnection)
         }
         return true
+    }
+    
+    /// - Returns: false when the record has the version that was deleted here. Then the download is not needed.
+    private func prepareToStore(_ record: CKRecord, number: Int) -> Bool {
+        serialize {
+            let fileName = record.recordID.recordName
+            guard isCurrentDownload(fileName, number) else { return true } // Nothing will be stored
+            if let deleted = versions.deletes[fileName], !deleted.isEmpty, deleted == changeTag(record) {
+                setPendingSave(of: record.recordID, true) // The engine can have dropped it after an error
+                endDownload(of: fileName, number: number)
+                return false
+            }
+            if record.assetContent != .deleted { cancelDelete(of: record.recordID) }
+            return true
+        }
+    }
+    
+    private func finishDownload(of record: CKRecord, number: Int) {
+        serialize {
+            guard isCurrentDownload(record.recordID.recordName, number) else { return }
+            noteTags(of: [record])
+            endDownload(of: record.recordID.recordName, number: number)
+        }
     }
     
     /// - Returns: `nil` when a retry is busy.
