@@ -10,20 +10,15 @@ extension CloudKitExchange: CKSyncEngineDelegate {
         switch event {
         case .stateUpdate(let event):
             do {
-                // Careful to save resource first, so if there is a crash,
-                // we continue from the previous state and don't lose anything
-                syncState.stateSerialization = event.stateSerialization
                 try forkedResource.performAtomically {
-                    if let r = forkedResource.repository as? (any Persistent) {
-                        try r.persist()
-                    }
-                    try saveState()
+                    syncState.stateSerialization = event.stateSerialization
+                    try saveResourceAndState()
                 }
             } catch {
                 Logger.exchange.error("Failed to save state: \(error)")
             }
         case .accountChange(let event):
-            handleAccountChange(event)
+            handleAccountChange(event.changeType)
         case .fetchedDatabaseChanges(let event):
             handleFetchedDatabaseChanges(event)
         case .fetchedRecordZoneChanges(let event):
@@ -32,7 +27,11 @@ extension CloudKitExchange: CKSyncEngineDelegate {
             handleSentRecordZoneChanges(event)
         case .sentDatabaseChanges:
             break
-        case .willFetchChanges, .willFetchRecordZoneChanges, .didFetchRecordZoneChanges, .didFetchChanges, .willSendChanges, .didSendChanges:
+        case .willFetchChanges:
+            fetchWillStart()
+        case .didFetchChanges:
+            fetchDidEnd()
+        case .willFetchRecordZoneChanges, .didFetchRecordZoneChanges, .willSendChanges, .didSendChanges:
             break
         @unknown default:
             Logger.exchange.info("Received unknown event: \(event)")
@@ -40,38 +39,48 @@ extension CloudKitExchange: CKSyncEngineDelegate {
     }
     
     public func nextRecordZoneChangeBatch(_ context: CKSyncEngine.SendChangesContext, syncEngine: CKSyncEngine) async -> CKSyncEngine.RecordZoneChangeBatch? {
-        let pendingChanges = syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) }
+        let pendingChanges = changesToSend(syncEngine.state.pendingRecordZoneChanges.filter { context.options.scope.contains($0) })
         return await CKSyncEngine.RecordZoneChangeBatch(pendingChanges: pendingChanges) { [self] recordID in
-            forkedResource.performAtomically {
-                guard recordID.recordName == id, recordFetchStatus != .uninitialized else {
-                    return nil
-                }
-                
-                do {
-                    if let resourceValue = try resourceForUpload() {
-                        let record = recordFetchStatus.record ?? CKRecord(recordType: recordType, recordID: recordID)
-                        let data = try JSONEncoder().encode(resourceValue)
-                        
-                        // Check if the data has change
-                        let existingData = try? record.extractResourceData()
-                        if data != existingData {
-                            try record.update(withResourceData: data, peerId: peerId, tempDir: tempDirURL)
-                            try forkedResource.update(.uploadingToCloudKit, with: resourceValue)
-                            return record
-                        } else {
-                            try forkedResource.removeContent(from: .uploadingToCloudKit)
-                            syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
-                            return nil
-                        }
+            recordForUpload(recordID)
+        }
+    }
+    
+    /// Nothing while a delivery is checked. A deletion is sent without a call of `recordForUpload`, so it must stop here.
+    func changesToSend(_ pending: [CKSyncEngine.PendingRecordZoneChange]) -> [CKSyncEngine.PendingRecordZoneChange] {
+        forkedResource.performAtomically { isCheckingDelivery ? [] : pending }
+    }
+    
+    /// The record to send for a pending change, or `nil` to skip it.
+    func recordForUpload(_ recordID: CKRecord.ID) -> CKRecord? {
+        forkedResource.performAtomically {
+            guard recordID.recordName == id, maySendNow else {
+                return nil
+            }
+            
+            do {
+                if let resourceValue = try resourceForUpload() {
+                    let record = recordFetchStatus.record ?? CKRecord(recordType: recordType, recordID: recordID)
+                    let data = try JSONEncoder().encode(resourceValue)
+                    
+                    // Check if the data has change
+                    let existingData = try? record.extractResourceData()
+                    if data != existingData {
+                        try record.update(withResourceData: data, peerId: peerId, tempDir: tempDirURL)
+                        try forkedResource.update(.uploadingToCloudKit, with: resourceValue)
+                        return record
                     } else {
                         try forkedResource.removeContent(from: .uploadingToCloudKit)
-                        syncEngine.state.remove(pendingRecordZoneChanges: [.saveRecord(recordID)])
+                        cloud.removeRecordChanges([.saveRecord(recordID)])
                         return nil
                     }
-                } catch {
-                    Logger.exchange.error("Error while preparing batch of changes: \(error)")
+                } else {
+                    try forkedResource.removeContent(from: .uploadingToCloudKit)
+                    cloud.removeRecordChanges([.saveRecord(recordID)])
                     return nil
                 }
+            } catch {
+                Logger.exchange.error("Error while preparing batch of changes: \(error)")
+                return nil
             }
         }
     }
