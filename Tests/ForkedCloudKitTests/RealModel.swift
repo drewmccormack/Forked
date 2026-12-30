@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import Forked
 
-#if canImport(ForkedModel)
+#if Model
 import ForkedMerge
 import ForkedModel
 
